@@ -37,7 +37,7 @@ jobs:
           plugins {
               id 'net.fabricmc.fabric-loom-remap' version '1.14-SNAPSHOT'
           }
-          version = '1.1.0'
+          version = '1.2.0'
           group = 'dev.crystal'
           dependencies {
               minecraft 'com.mojang:minecraft:1.21.11'
@@ -56,7 +56,7 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "crystalclient",
-            "version": "1.1.0",
+            "version": "1.2.0",
             "name": "Crystal Client",
             "environment": "client",
             "entrypoints": { "client": ["dev.crystal.CrystalClient"] },
@@ -70,7 +70,7 @@ jobs:
             "required": true,
             "package": "dev.crystal.mixin",
             "compatibilityLevel": "JAVA_21",
-            "client": ["HandledScreenAccessor"],
+            "client": ["HandledScreenAccessor", "UseMixin"],
             "injectors": { "defaultRequire": 1 }
           }
           EOF
@@ -90,6 +90,30 @@ jobs:
           }
           EOF
 
+          cat > src/main/java/dev/crystal/mixin/UseMixin.java <<'EOF'
+          package dev.crystal.mixin;
+
+          import dev.crystal.Config;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.item.Items;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          // Stops vanilla right-click from also placing while AutoCrystal is in control
+          @Mixin(MinecraftClient.class)
+          public class UseMixin {
+              @Inject(method = "doItemUse", at = @At("HEAD"), cancellable = true)
+              private void crystal$use(CallbackInfo ci) {
+                  var player = ((MinecraftClient) (Object) this).player;
+                  if (!Config.crystal || player == null) return;
+                  var held = player.getMainHandStack();
+                  if (held.isOf(Items.OBSIDIAN) || held.isOf(Items.END_CRYSTAL)) ci.cancel();
+              }
+          }
+          EOF
+
           cat > src/main/java/dev/crystal/Config.java <<'EOF'
           package dev.crystal;
 
@@ -100,11 +124,11 @@ jobs:
           import org.lwjgl.glfw.GLFW;
 
           public class Config {
-              public static boolean crystal = true, hover = true, anchor = true, doubleAnchor = true;
+              public static boolean crystal = true, hover = true, anchor = true, doubleAnchor = true, fastAnchor = true;
               public static int menuKey = GLFW.GLFW_KEY_RIGHT_SHIFT;
               public static int anchorKey = GLFW.GLFW_KEY_V;
               public static int doubleKey = GLFW.GLFW_KEY_B;
-              public static int placeDelay = 1, breakDelay = 1, anchorDelay = 2, totemSlot = 9;
+              public static int crystalPlaceDelay = 0, crystalBreakDelay = 0, anchorDelay = 2, totemSlot = 9;
 
               private static Path file() {
                   return FabricLoader.getInstance().getConfigDir().resolve("crystalclient.properties");
@@ -138,19 +162,23 @@ jobs:
           cat > src/main/java/dev/crystal/Menu.java <<'EOF'
           package dev.crystal;
 
+          import java.util.ArrayList;
+          import java.util.List;
           import java.util.function.Consumer;
           import java.util.function.Supplier;
+          import net.minecraft.client.gui.Click;
           import net.minecraft.client.gui.DrawContext;
           import net.minecraft.client.gui.screen.Screen;
-          import net.minecraft.client.gui.widget.ButtonWidget;
           import net.minecraft.client.input.KeyInput;
           import net.minecraft.client.util.InputUtil;
           import net.minecraft.text.Text;
           import org.lwjgl.glfw.GLFW;
 
           public class Menu extends Screen {
+              private record Row(int col, int y, String name, Supplier<String> value, Runnable click) {}
+              private static final int ACCENT = 0xFFB45CFF;
+              private final List<Row> rows = new ArrayList<>();
               private Consumer<Integer> binding;
-              private int row;
 
               public Menu() {
                   super(Text.literal("Crystal Client"));
@@ -158,41 +186,72 @@ jobs:
 
               @Override
               protected void init() {
-                  row = 0;
-                  add(0, () -> "AutoCrystal: " + onOff(Config.crystal), () -> Config.crystal = !Config.crystal);
-                  add(1, () -> "Place delay: " + Config.placeDelay, () -> Config.placeDelay = (Config.placeDelay + 1) % 7);
-                  add(1, () -> "Break delay: " + Config.breakDelay, () -> Config.breakDelay = (Config.breakDelay + 1) % 7);
-                  row = 3;
-                  add(0, () -> "HoverTotem: " + onOff(Config.hover), () -> Config.hover = !Config.hover);
-                  add(1, () -> "Totem slot: " + Config.totemSlot, () -> Config.totemSlot = Config.totemSlot % 9 + 1);
-                  row = 4;
-                  add(0, () -> "AnchorMacro: " + onOff(Config.anchor), () -> Config.anchor = !Config.anchor);
-                  bind(1, "Anchor key", () -> Config.anchorKey, k -> Config.anchorKey = k);
-                  row = 5;
-                  add(0, () -> "DoubleAnchor: " + onOff(Config.doubleAnchor), () -> Config.doubleAnchor = !Config.doubleAnchor);
-                  bind(1, "Double key", () -> Config.doubleKey, k -> Config.doubleKey = k);
-                  row = 6;
-                  add(0, () -> "Anchor delay: " + Config.anchorDelay, () -> Config.anchorDelay = Config.anchorDelay % 8 + 1);
-                  bind(1, "Menu key", () -> Config.menuKey, k -> Config.menuKey = k);
+                  rows.clear();
+                  toggle(0, 0, "AutoCrystal", () -> Config.crystal, () -> Config.crystal = !Config.crystal);
+                  row(0, 1, "Place delay", () -> "" + Config.crystalPlaceDelay, () -> Config.crystalPlaceDelay = (Config.crystalPlaceDelay + 1) % 7);
+                  row(0, 2, "Break delay", () -> "" + Config.crystalBreakDelay, () -> Config.crystalBreakDelay = (Config.crystalBreakDelay + 1) % 7);
+                  toggle(0, 4, "HoverTotem", () -> Config.hover, () -> Config.hover = !Config.hover);
+                  row(0, 5, "Totem slot", () -> "" + Config.totemSlot, () -> Config.totemSlot = Config.totemSlot % 9 + 1);
+                  toggle(1, 0, "AnchorMacro", () -> Config.anchor, () -> Config.anchor = !Config.anchor);
+                  bind(1, 1, "Anchor key", () -> Config.anchorKey, k -> Config.anchorKey = k);
+                  toggle(1, 2, "DoubleAnchor", () -> Config.doubleAnchor, () -> Config.doubleAnchor = !Config.doubleAnchor);
+                  bind(1, 3, "Double key", () -> Config.doubleKey, k -> Config.doubleKey = k);
+                  toggle(1, 4, "Fast anchors", () -> Config.fastAnchor, () -> Config.fastAnchor = !Config.fastAnchor);
+                  row(1, 5, "Anchor delay", () -> "" + Config.anchorDelay, () -> Config.anchorDelay = Config.anchorDelay % 8 + 1);
+                  bind(1, 6, "Menu key", () -> Config.menuKey, k -> Config.menuKey = k);
               }
 
-              private static String onOff(boolean b) {
-                  return b ? "ON" : "OFF";
+              private void row(int col, int i, String name, Supplier<String> value, Runnable click) {
+                  rows.add(new Row(col, i, name, value, click));
               }
 
-              private ButtonWidget add(int column, Supplier<String> label, Runnable action) {
-                  int y = 30 + row * 22;
-                  if (column == 1) row++;
-                  return addDrawableChild(ButtonWidget.builder(Text.literal(label.get()), b -> {
-                      action.run();
-                      b.setMessage(Text.literal(label.get()));
-                      Config.save();
-                  }).dimensions(width / 2 - 154 + column * 156, y, 152, 20).build());
+              private void toggle(int col, int i, String name, Supplier<Boolean> get, Runnable click) {
+                  row(col, i, name, () -> get.get() ? "ON" : "OFF", click);
               }
 
-              private void bind(int column, String name, Supplier<Integer> get, Consumer<Integer> set) {
-                  add(column, () -> name + ": " + InputUtil.Type.KEYSYM.createFromCode(get.get()).getLocalizedText().getString(),
+              private void bind(int col, int i, String name, Supplier<Integer> get, Consumer<Integer> set) {
+                  row(col, i, name, () -> InputUtil.Type.KEYSYM.createFromCode(get.get()).getLocalizedText().getString(),
                           () -> binding = set);
+              }
+
+              private int left(Row r) {
+                  return width / 2 - 154 + r.col() * 156;
+              }
+
+              private int top(Row r) {
+                  return height / 2 - 68 + r.y() * 22;
+              }
+
+              @Override
+              public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
+                  int x = width / 2 - 162, y = height / 2 - 94;
+                  ctx.fill(x, y, x + 324, y + 186, 0xEE14101C);
+                  ctx.fill(x, y, x + 324, y + 2, ACCENT);
+                  String title = binding == null ? "CRYSTAL CLIENT" : "Press a key (Esc cancels)";
+                  ctx.drawCenteredTextWithShadow(textRenderer, title, width / 2, y + 10, ACCENT);
+                  for (Row r : rows) {
+                      int rx = left(r), ry = top(r);
+                      boolean over = mouseX >= rx && mouseX < rx + 152 && mouseY >= ry && mouseY < ry + 20;
+                      String v = r.value().get();
+                      ctx.fill(rx, ry, rx + 152, ry + 20, over ? 0xFF33294A : 0xFF221C30);
+                      if (v.equals("ON")) ctx.fill(rx, ry, rx + 2, ry + 20, ACCENT);
+                      ctx.drawTextWithShadow(textRenderer, r.name(), rx + 8, ry + 6, 0xFFFFFFFF);
+                      int color = v.equals("OFF") ? 0xFF777777 : ACCENT;
+                      ctx.drawTextWithShadow(textRenderer, v, rx + 144 - textRenderer.getWidth(v), ry + 6, color);
+                  }
+              }
+
+              @Override
+              public boolean mouseClicked(Click click, boolean doubled) {
+                  for (Row r : rows) {
+                      int rx = left(r), ry = top(r);
+                      if (click.x() >= rx && click.x() < rx + 152 && click.y() >= ry && click.y() < ry + 20) {
+                          r.click().run();
+                          Config.save();
+                          return true;
+                      }
+                  }
+                  return super.mouseClicked(click, doubled);
               }
 
               @Override
@@ -201,15 +260,7 @@ jobs:
                   if (input.key() != GLFW.GLFW_KEY_ESCAPE) binding.accept(input.key());
                   binding = null;
                   Config.save();
-                  clearAndInit();
                   return true;
-              }
-
-              @Override
-              public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
-                  super.render(ctx, mouseX, mouseY, delta);
-                  String title = binding == null ? "Crystal Client" : "Press a key (Esc cancels)";
-                  ctx.drawCenteredTextWithShadow(textRenderer, title, width / 2, 14, 0xFFFF55FF);
               }
 
               @Override
@@ -287,6 +338,7 @@ jobs:
 
                   if (!mc.options.useKey.isPressed()) {
                       placedObby = false;
+                      crystalWait = 0;
                       return;
                   }
                   if (Config.crystal) autoCrystal(mc);
@@ -327,25 +379,25 @@ jobs:
                       crystalWait--;
                       return;
                   }
-                  HitResult target = mc.crosshairTarget;
+                      HitResult target = mc.crosshairTarget;
                   if (target instanceof EntityHitResult hit && hit.getEntity() instanceof EndCrystalEntity) {
                       mc.interactionManager.attackEntity(mc.player, hit.getEntity());
                       mc.player.swingHand(Hand.MAIN_HAND);
-                      crystalWait = Config.breakDelay;
+                      crystalWait = Config.crystalBreakDelay;
                   } else if (target instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK) {
                       var state = mc.world.getBlockState(hit.getBlockPos());
                       if (state.isOf(Blocks.OBSIDIAN) || state.isOf(Blocks.BEDROCK)) {
                           placedObby = true;
                           if (select(mc, Items.END_CRYSTAL)) use(mc, hit);
+                          crystalWait = Config.crystalPlaceDelay;
                       } else if (!placedObby && select(mc, Items.OBSIDIAN)) {
                           use(mc, hit);
                           placedObby = true;
                       }
-                      crystalWait = Config.placeDelay;
                   }
               }
 
-              private void start(boolean twice) {
+          private void start(boolean twice) {
                   isDouble = twice;
                   step = 0;
                   anchorWait = 0;
@@ -402,7 +454,7 @@ jobs:
 
               private void next() {
                   step++;
-                  anchorWait = Config.anchorDelay;
+                  anchorWait = Config.fastAnchor ? 0 : Config.anchorDelay;
                   timeout = 20;
               }
 
@@ -446,7 +498,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v1.1.${{ github.run_number }}" build/libs/*.jar \
-            --title "Crystal Client v1.1.${{ github.run_number }}" \
+          gh release create "v1.2.${{ github.run_number }}" build/libs/*.jar \
+            --title "Crystal Client v1.2.${{ github.run_number }}" \
             --notes "Automated build for Fabric 1.21.11" \
             --target "${{ github.sha }}"
