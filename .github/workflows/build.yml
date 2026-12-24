@@ -1,0 +1,221 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.2.1
+
+      - name: Generate mod source
+        run: |
+          mkdir -p src/main/java/dev/crystal src/main/resources
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'crystalclient'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'net.fabricmc.fabric-loom-remap' version '1.14-SNAPSHOT'
+          }
+          version = '1.0.0'
+          group = 'dev.crystal'
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.11'
+              mappings 'net.fabricmc:yarn:1.21.11+build.4:v2'
+              modImplementation 'net.fabricmc:fabric-loader:0.18.4'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.141.1+1.21.11'
+          }
+          tasks.withType(JavaCompile).configureEach {
+              options.release = 21
+          }
+          EOF
+
+          echo 'org.gradle.jvmargs=-Xmx3G' > gradle.properties
+
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "crystalclient",
+            "version": "1.0.0",
+            "name": "Crystal Client",
+            "environment": "client",
+            "entrypoints": { "client": ["dev.crystal.CrystalClient"] },
+            "depends": {
+              "fabricloader": ">=0.18.0",
+              "minecraft": "1.21.11",
+              "fabric-api": "*"
+            }
+          }
+          EOF
+
+          cat > src/main/java/dev/crystal/CrystalClient.java <<'EOF'
+          package dev.crystal;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.minecraft.block.Blocks;
+          import net.minecraft.block.RespawnAnchorBlock;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.entity.decoration.EndCrystalEntity;
+          import net.minecraft.item.Item;
+          import net.minecraft.item.Items;
+          import net.minecraft.screen.slot.SlotActionType;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.Identifier;
+          import net.minecraft.util.hit.BlockHitResult;
+          import net.minecraft.util.hit.EntityHitResult;
+          import org.lwjgl.glfw.GLFW;
+
+          public class CrystalClient implements ClientModInitializer {
+              private boolean crystal = true, totem = true, anchor = true;
+              private boolean rDown, gDown, hDown;
+              private int delay;
+
+              @Override
+              public void onInitializeClient() {
+                  ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+                  HudElementRegistry.addLast(Identifier.of("crystalclient", "hud"), (ctx, counter) -> {
+                      MinecraftClient mc = MinecraftClient.getInstance();
+                      String[] lines = {
+                          "[R] AutoCrystal " + (crystal ? "ON" : "OFF"),
+                          "[G] AutoTotem " + (totem ? "ON" : "OFF"),
+                          "[H] AnchorMacro " + (anchor ? "ON" : "OFF")
+                      };
+                      for (int i = 0; i < lines.length; i++) {
+                          ctx.drawTextWithShadow(mc.textRenderer, lines[i], 4, 4 + i * 10, 0xFFFF55FF);
+                      }
+                  });
+              }
+
+              private boolean key(MinecraftClient mc, int code) {
+                  return InputUtil.isKeyPressed(mc.getWindow(), code);
+              }
+
+              private void tick(MinecraftClient mc) {
+                  if (mc.player == null || mc.world == null || mc.interactionManager == null) return;
+                  if (mc.currentScreen != null) return;
+
+                  boolean r = key(mc, GLFW.GLFW_KEY_R);
+                  boolean g = key(mc, GLFW.GLFW_KEY_G);
+                  boolean h = key(mc, GLFW.GLFW_KEY_H);
+                  if (r && !rDown) crystal = !crystal;
+                  if (g && !gDown) totem = !totem;
+                  if (h && !hDown) anchor = !anchor;
+                  rDown = r;
+                  gDown = g;
+                  hDown = h;
+
+                  if (totem) autoTotem(mc);
+
+                  if (delay > 0) {
+                      delay--;
+                      return;
+                  }
+                  if (!mc.options.useKey.isPressed()) return;
+                  if (anchor && anchorMacro(mc)) return;
+                  if (crystal) autoCrystal(mc);
+              }
+
+              private void autoTotem(MinecraftClient mc) {
+                  if (mc.player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)) return;
+                  for (int i = 0; i < 36; i++) {
+                      if (mc.player.getInventory().getStack(i).isOf(Items.TOTEM_OF_UNDYING)) {
+                          int slot = i < 9 ? 36 + i : i;
+                          mc.interactionManager.clickSlot(mc.player.playerScreenHandler.syncId,
+                                  slot, 40, SlotActionType.SWAP, mc.player);
+                          return;
+                      }
+                  }
+              }
+
+              private void autoCrystal(MinecraftClient mc) {
+                  if (!mc.player.getMainHandStack().isOf(Items.END_CRYSTAL)) return;
+                  if (mc.crosshairTarget instanceof EntityHitResult hit
+                          && hit.getEntity() instanceof EndCrystalEntity) {
+                      mc.interactionManager.attackEntity(mc.player, hit.getEntity());
+                      mc.player.swingHand(Hand.MAIN_HAND);
+                      delay = 1;
+                  } else if (mc.crosshairTarget instanceof BlockHitResult hit) {
+                      var state = mc.world.getBlockState(hit.getBlockPos());
+                      if (state.isOf(Blocks.OBSIDIAN) || state.isOf(Blocks.BEDROCK)) {
+                          use(mc, hit);
+                          delay = 1;
+                      }
+                  }
+              }
+
+              private boolean anchorMacro(MinecraftClient mc) {
+                  if (!(mc.crosshairTarget instanceof BlockHitResult hit)) return false;
+                  var state = mc.world.getBlockState(hit.getBlockPos());
+                  if (!state.isOf(Blocks.RESPAWN_ANCHOR)) return false;
+
+                  if (state.get(RespawnAnchorBlock.CHARGES) == 0) {
+                      if (!select(mc, Items.GLOWSTONE)) return true;
+                  } else if (mc.player.getMainHandStack().isOf(Items.GLOWSTONE)) {
+                      if (!select(mc, Items.RESPAWN_ANCHOR) && !select(mc, Items.TOTEM_OF_UNDYING)) return true;
+                  }
+                  use(mc, hit);
+                  delay = 2;
+                  return true;
+              }
+
+              private boolean select(MinecraftClient mc, Item item) {
+                  for (int i = 0; i < 9; i++) {
+                      if (mc.player.getInventory().getStack(i).isOf(item)) {
+                          mc.player.getInventory().setSelectedSlot(i);
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+
+              private void use(MinecraftClient mc, BlockHitResult hit) {
+                  mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, hit);
+                  mc.player.swingHand(Hand.MAIN_HAND);
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle build --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crystalclient
+          path: build/libs/*.jar
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v1.0.${{ github.run_number }}" build/libs/*.jar \
+            --title "Crystal Client v1.0.${{ github.run_number }}" \
+            --notes "Automated build for Fabric 1.21.11" \
+            --target "${{ github.sha }}"
